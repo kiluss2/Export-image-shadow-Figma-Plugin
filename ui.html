@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html>
+  <body
+    style="margin:0; font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif; font-size:12px;"
+  >
+    <div style="padding:10px;">
+      <div id="title" style="margin-bottom:4px; font-weight:600;">
+        Export…
+      </div>
+
+      <div
+        id="meta"
+        style="margin-bottom:4px; font-size:11px; color:#555;"
+      ></div>
+
+      <label style="display:block; margin-bottom:8px; font-size:11px;">
+        <input type="checkbox" id="onlyShadow" checked />
+        Only shadow
+      </label>
+
+      <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+        <button id="btn1x" disabled>@1x</button>
+        <button id="btn2x" disabled>@2x</button>
+        <button id="btn3x" disabled>@3x</button>
+      </div>
+
+      <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+        <button id="btnZip" disabled>Export ZIP (1x+2x+3x)</button>
+        <button id="btnClose">Close</button>
+      </div>
+    </div>
+
+    <script>
+      let baseName = "layer";
+      let fullByScale = {};
+      let shadowByScale = {};
+      let onlyShadow = true;
+
+      function currentLabelSuffix() {
+        return onlyShadow ? "_shadow" : "";
+      }
+
+      function saveBytesToFile(bytesArray, filename, mimeType) {
+        const u8 =
+          bytesArray instanceof Uint8Array
+            ? bytesArray
+            : new Uint8Array(bytesArray);
+        const blob = new Blob([u8], {
+          type: mimeType || "application/octet-stream",
+        });
+        const url = URL.createObjectURL(blob);
+
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+
+        URL.revokeObjectURL(url);
+      }
+
+      // ---------- ZIP helpers ----------
+      const CRC_TABLE = (() => {
+        const table = new Uint32Array(256);
+        for (let n = 0; n < 256; n++) {
+          let c = n;
+          for (let k = 0; k < 8; k++) {
+            c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+          }
+          table[n] = c >>> 0;
+        }
+        return table;
+      })();
+
+      function crc32(buf) {
+        let c = 0 ^ -1;
+        for (let i = 0; i < buf.length; i++) {
+          c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+        }
+        return (c ^ -1) >>> 0;
+      }
+
+      function strToBytes(str) {
+        return new TextEncoder().encode(str);
+      }
+
+      function makeZip(files) {
+        // files: [{ name, data: Uint8Array }]
+        let localParts = [];
+        let centralParts = [];
+        let localOffset = 0;
+
+        files.forEach((file) => {
+          const nameBytes = strToBytes(file.name);
+          const data = file.data;
+          const crc = crc32(data);
+          const size = data.length;
+
+          const local = new Uint8Array(30 + nameBytes.length + size);
+          let p = 0;
+          const writeU16 = (v) => {
+            local[p++] = v & 0xff;
+            local[p++] = (v >>> 8) & 0xff;
+          };
+          const writeU32 = (v) => {
+            local[p++] = v & 0xff;
+            local[p++] = (v >>> 8) & 0xff;
+            local[p++] = (v >>> 16) & 0xff;
+            local[p++] = (v >>> 24) & 0xff;
+          };
+
+          writeU32(0x04034b50); // sig
+          writeU16(20); // ver needed
+          writeU16(0); // flags
+          writeU16(0); // method (store)
+          writeU16(0); // time
+          writeU16(0); // date
+          writeU32(crc);
+          writeU32(size);
+          writeU32(size);
+          writeU16(nameBytes.length);
+          writeU16(0); // extra
+          local.set(nameBytes, p);
+          p += nameBytes.length;
+          local.set(data, p);
+
+          localParts.push(local);
+
+          const central = new Uint8Array(46 + nameBytes.length);
+          p = 0;
+          const cU16 = (v) => {
+            central[p++] = v & 0xff;
+            central[p++] = (v >>> 8) & 0xff;
+          };
+          const cU32 = (v) => {
+            central[p++] = v & 0xff;
+            central[p++] = (v >>> 8) & 0xff;
+            central[p++] = (v >>> 16) & 0xff;
+            central[p++] = (v >>> 24) & 0xff;
+          };
+
+          cU32(0x02014b50); // central sig
+          cU16(20); // ver made
+          cU16(20); // ver needed
+          cU16(0); // flags
+          cU16(0); // method
+          cU16(0); // time
+          cU16(0); // date
+          cU32(crc);
+          cU32(size);
+          cU32(size);
+          cU16(nameBytes.length);
+          cU16(0); // extra
+          cU16(0); // comment
+          cU16(0); // disk
+          cU16(0); // int attrs
+          cU32(0); // ext attrs
+          cU32(localOffset); // local offset
+          central.set(nameBytes, p);
+
+          centralParts.push(central);
+          localOffset += local.length;
+        });
+
+        const centralSize = centralParts.reduce(
+          (sum, p) => sum + p.length,
+          0
+        );
+        const totalSize = localOffset + centralSize + 22;
+        const out = new Uint8Array(totalSize);
+        let o = 0;
+
+        localParts.forEach((p) => {
+          out.set(p, o);
+          o += p.length;
+        });
+        const centralStart = o;
+
+        centralParts.forEach((p) => {
+          out.set(p, o);
+          o += p.length;
+        });
+
+        const oU16 = (v) => {
+          out[o++] = v & 0xff;
+          out[o++] = (v >>> 8) & 0xff;
+        };
+        const oU32 = (v) => {
+          out[o++] = v & 0xff;
+          out[o++] = (v >>> 8) & 0xff;
+          out[o++] = (v >>> 16) & 0xff;
+          out[o++] = (v >>> 24) & 0xff;
+        };
+
+        oU32(0x06054b50); // EOCD
+        oU16(0);
+        oU16(0);
+        oU16(files.length);
+        oU16(files.length);
+        oU32(centralSize);
+        oU32(centralStart);
+        oU16(0); // comment
+
+        return out;
+      }
+      // ---------- end ZIP helpers ----------
+
+      function currentSet(scale) {
+        return onlyShadow ? shadowByScale[scale] : fullByScale[scale];
+      }
+
+      // Receive from plugin
+      window.onmessage = (event) => {
+        const msg = event.data.pluginMessage;
+        if (!msg || msg.type !== "ready") return;
+
+        baseName = msg.name || "layer";
+        document.getElementById("title").textContent =
+          'Export "' + baseName + '"';
+
+        if (msg.width && msg.height) {
+          document.getElementById("meta").textContent =
+            "Render bounds (incl. shadow): " +
+            msg.width +
+            " × " +
+            msg.height +
+            " px";
+        } else {
+          document.getElementById("meta").textContent = "";
+        }
+
+        fullByScale = {};
+        shadowByScale = {};
+
+        msg.fullImages.forEach((img) => {
+          fullByScale[img.scale] = new Uint8Array(img.bytes);
+        });
+        msg.shadowImages.forEach((img) => {
+          shadowByScale[img.scale] = new Uint8Array(img.bytes);
+        });
+
+        ["btn1x", "btn2x", "btn3x", "btnZip"].forEach((id) => {
+          document.getElementById(id).disabled = false;
+        });
+      };
+
+      document.getElementById("onlyShadow").onchange = (e) => {
+        onlyShadow = e.target.checked;
+      };
+
+      // Individual PNGs
+      document.getElementById("btn1x").onclick = () => {
+        const bytes = currentSet(1);
+        if (bytes)
+          saveBytesToFile(
+            bytes,
+            baseName + currentLabelSuffix() + "@1x.png",
+            "image/png"
+          );
+      };
+      document.getElementById("btn2x").onclick = () => {
+        const bytes = currentSet(2);
+        if (bytes)
+          saveBytesToFile(
+            bytes,
+            baseName + currentLabelSuffix() + "@2x.png",
+            "image/png"
+          );
+      };
+      document.getElementById("btn3x").onclick = () => {
+        const bytes = currentSet(3);
+        if (bytes)
+          saveBytesToFile(
+            bytes,
+            baseName + currentLabelSuffix() + "@3x.png",
+            "image/png"
+          );
+      };
+
+      // ZIP (all three)
+      document.getElementById("btnZip").onclick = () => {
+        const files = [];
+        [1, 2, 3].forEach((scale) => {
+          const bytes = currentSet(scale);
+          if (!bytes) return;
+          files.push({
+            name: `${baseName}${currentLabelSuffix()}@${scale}x.png`,
+            data: bytes,
+          });
+        });
+        if (!files.length) return;
+
+        const zipBytes = makeZip(files);
+        saveBytesToFile(
+          zipBytes,
+          `${baseName}${currentLabelSuffix()}_export.zip`,
+          "application/zip"
+        );
+      };
+
+      document.getElementById("btnClose").onclick = () => {
+        parent.postMessage({ pluginMessage: { type: "close" } }, "*");
+      };
+    </script>
+  </body>
+</html>
